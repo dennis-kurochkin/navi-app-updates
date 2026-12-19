@@ -1,0 +1,54 @@
+name: Publish signed Navi update
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        required: true
+        description: Draft release ID
+      digest:
+        required: true
+        description: SHA-256 of the approved ZIP
+permissions:
+  contents: write
+concurrency:
+  group: stable
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      ID: ${{ inputs.release_id }}
+      HASH: ${{ inputs.digest }}
+    steps:
+      - name: Verify the exact draft before publishing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:ID -notmatch '^\d+$' -or $env:HASH -notmatch '^[a-f0-9]{64}$') { throw 'Invalid input' }
+          $path = "repos/$env:REPO/releases/$env:ID"
+          $draft = gh api $path | ConvertFrom-Json
+          if (!$draft.draft -or $draft.prerelease -or $draft.tag_name -notmatch '^v\d+\.\d+\.\d+$') { throw 'Expected draft' }
+          $version = $draft.tag_name.Substring(1)
+          if ($env:REPO -eq 'dennis-kurochkin/Navi-Releases' -and $version -ne '1.5.9') { throw 'Bridge only' }
+          $zip = "Navi-$version-win-x64.zip"
+          if ($draft.assets.Count -ne 2 -or $zip -cnotin $draft.assets.name -or 'latest.json' -cnotin $draft.assets.name) { throw 'Unexpected assets' }
+          gh release download $draft.tag_name --repo $env:REPO --pattern latest.json --pattern $zip
+          $manifest = Get-Content latest.json -Raw | ConvertFrom-Json
+          $hash = (Get-FileHash $zip).Hash
+          if ($hash -ne $env:HASH -or $hash -cne $manifest.Sha256 -or $version -cne $manifest.Version) { throw 'Mismatch' }
+          $key = [Security.Cryptography.ECDsa]::Create()
+          $key.ImportFromPem(@'
+          -----BEGIN PUBLIC KEY-----
+          MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERCJD8gZqPgsVcuaPVnNuqHleHT0D
+          +IPdkGP+y8KnLcGgtdYsdQ2RhngxYL/+WT8r/ku6Crek3NabBmkWptR/Zw==
+          -----END PUBLIC KEY-----
+          '@)
+          $data = [Text.Encoding]::UTF8.GetBytes("$zip`n$hash")
+          if (!$key.VerifyData($data, [Convert]::FromBase64String($manifest.Signature), [Security.Cryptography.HashAlgorithmName]::SHA256)) { throw 'Invalid signature' }
+          gh api $path -X PATCH -F draft=false -f make_latest=true --silent
+          $public = Invoke-RestMethod "https://api.github.com/repos/$env:REPO/releases/latest"
+          if ($public.id -ne $draft.id) { throw 'Latest release not visible' }
