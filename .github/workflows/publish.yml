@@ -50,5 +50,9 @@ jobs:
           $data = [Text.Encoding]::UTF8.GetBytes("$zip`n$hash")
           if (!$key.VerifyData($data, [Convert]::FromBase64String($manifest.Signature), [Security.Cryptography.HashAlgorithmName]::SHA256)) { throw 'Invalid signature' }
           gh api $path -X PATCH -F draft=false -f make_latest=true --silent
-          $public = Invoke-RestMethod "https://api.github.com/repos/$env:REPO/releases/latest"
+          foreach ($delay in 0,1,2,4,8,15) {
+            if ($delay) { Start-Sleep -Seconds $delay }
+            $public = gh api "repos/$env:REPO/releases/latest" | ConvertFrom-Json
+            if ($public.id -eq $draft.id) { break }
+          }
           if ($public.id -ne $draft.id) { throw 'Latest release not visible' }
